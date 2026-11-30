@@ -87,13 +87,17 @@ rankings are compared with Kendall's tau and two Pareto frontiers.
 | `harness/runner.py` | Entry point, resume and result writing |
 | `harness/proxy.py` | One OpenAI-compatible endpoint for both models; wakes the requested model, batches concurrent requests |
 | `harness/pz_runner.py` | Abacus experiment: per policy, runs Palimpzest against the proxy and records plan, API cost, GPU time, switches, F1 |
-| `harness/pz_query.py` | Runs in the Palimpzest environment: Abacus's CUAD query, API prices for the vLLM models, CUAD validator |
+| `harness/pz_query.py` | Runs in the Palimpzest environment: Abacus's CUAD query, token prices for the vLLM models, CUAD validator |
+| `harness/calibrate.py` | Serving-aware token prices: GPU cost per input and output token, measured per model on train chunks |
 | `configs/smoke.yaml` | Two small models, for a 4 GB laptop GPU |
 | `configs/smoke_l4.yaml` | The same small models on an L4 |
 | `configs/smoke_8b_l4.yaml` | The same test with the two 8B models of the main experiment |
 | `configs/cuad.yaml` | Main experiment |
 | `configs/cuad_pilot.yaml` | Same plans on the first 40 chunks, one repeat, to measure throughput |
+| `configs/cuad_repeats.yaml` | Two more batched runs of every plan, for run-to-run variance |
+| `configs/cuad_fp8.yaml` | Batched runs with an FP8 KV cache (`vllm.kv_cache_dtype`), to test the KV-cache explanation |
 | `configs/cuad_pz.yaml` | Abacus chooses the plan at API prices (MaxQuality, MinCost, MinTime); the harness measures it on the GPU |
+| `configs/cuad_pz_gpu.yaml` | Abacus MinCost with serving-aware prices measured on the GPU (`prices: measured`) |
 | `launch/` | Docker (laptop); GCP network setup, VM creation, startup script and CPU test; Slurm + Apptainer (TRUBA); Kubernetes Job |
 | `cloudbuild.*.yaml` | Cloud Build jobs: image build, VM creation with retries, CPU test image |
 | `Dockerfile.cpu`, `tests/stub_vllm/` | CPU image with a stub vLLM for testing without a GPU |
@@ -181,6 +185,13 @@ PROJECT=<project-id> ./launch/gcp_upload_cuad.sh      # once: test and train chu
 PROJECT=<project-id> CONFIG=configs/cuad_pz.yaml MACHINE=g2-standard-16 MAX_RUN=6h RETRY=1 \
   ./launch/gcp_gpu_run.sh
 ```
+
+With `prices: measured` (`configs/cuad_pz_gpu.yaml`), `harness/calibrate.py` first measures, for
+each model alone on the GPU, the time of a prefill-only pass and of a full pass over 40 train
+chunks, with as many requests in flight as Palimpzest sends. The prefill time per prompt token and
+the remaining time per completion token, times the VM price, become the model's input and output
+token prices. They are written to `results/<experiment>/calibration.json` (reused on resume) and to
+the `prices` field of every row.
 
 To test without a GPU, with Palimpzest installed in a separate environment:
 

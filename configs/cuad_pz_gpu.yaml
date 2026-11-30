@@ -1,0 +1,51 @@
+# Abacus with serving-aware prices: the same query, models and optimizer settings as
+# configs/cuad_pz.yaml, but Abacus prices tokens at what they cost on this GPU instead of API prices.
+# Before Abacus runs, harness/calibrate.py measures each model's GPU seconds per input and output
+# token on 40 train chunks (8 requests in flight, as Palimpzest sends) and converts them to USD with
+# the VM price. Only MinCost is run: MaxQuality does not use prices, and MinTime does not use them
+# either. Compare its plan with MinCost's at API prices (results/cuad-25-pz-full/pz_runs.jsonl).
+# In pz_runs.jsonl the field api_cost_usd holds Palimpzest's cost at the prices in the field prices.
+experiment: cuad-25-pz-gpu
+output_dir: /results
+models:
+  llama:
+    hf_id: meta-llama/Llama-3.1-8B-Instruct
+    port: 8001
+  qwen:
+    hf_id: Qwen/Qwen2.5-7B-Instruct
+    port: 8002
+vllm:
+  gpu_memory_utilization: 0.85
+  max_model_len: 8192
+  enforce_eager: false
+  env: {}
+repeats: 1
+palimpzest:
+  test: /data/cuad_25.jsonl
+  train: /data/cuad_train_25.jsonl
+  labels: /data/cuad_25_labels.json
+  n_records: null          # all 160 test chunks
+  proxy_port: 8000
+  # Output limit added by the proxy: Palimpzest sets none, and on 2026-11-15 single Llama answers
+  # filled most of the 9,040-token KV cache (358 requests timed out). The control experiment uses 768
+  # for about 20 categories; this operator extracts 41.
+  max_tokens: 2048
+  python: /opt/pz/bin/python
+  policies:
+  - {kind: mincost}
+  prices: measured
+  calibration:
+    # g2-standard-16 on-demand (1 L4, 16 vCPUs, 64 GB RAM), GCP accelerator-optimized pricing page.
+    # Only the ratio between the measured prices decides the plan; this value just converts to USD.
+    gpu_usd_per_hour: 1.147208384
+    n_chunks: 40           # train chunks, spread over the 25 train contracts
+  optimizer:
+    k: 6
+    j: 4
+    # 20 as in the pilot (cuad-25-pz-pilot): with 50, MinCost alone was estimated at about 6 hours.
+    sample_budget: 20
+    seed: 0
+    # Concurrent requests from Palimpzest. Llama's KV cache holds about 9,000 tokens (2-3 requests);
+    # with 32 workers requests queued past the client's 600 s timeout (2026-11-15).
+    max_workers: 8
+    allow_rag_reduction: false

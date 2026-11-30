@@ -36,6 +36,8 @@ class ServerPool:
         ]
         if v.get("enforce_eager"):
             cmd.append("--enforce-eager")
+        if v.get("kv_cache_dtype"):
+            cmd += ["--kv-cache-dtype", v["kv_cache_dtype"]]
         return cmd
 
     def _post(self, name, path, timeout=600):

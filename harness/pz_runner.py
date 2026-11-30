@@ -1,10 +1,12 @@
 """Runs Abacus (Palimpzest) on the self-hosted models and measures the plans it chooses.
 
-Started by harness.runner when the config has a `palimpzest` section. For every policy it
+Started by harness.runner when the config has a `palimpzest` section. With `prices: measured`
+it first measures what a token costs on this GPU (harness/calibrate.py) and gives Abacus those
+prices instead of API prices. Then, for every policy, it
 1. resets the prefix cache and the switch counters,
 2. runs harness/pz_query.py in the Palimpzest environment against the switching proxy: Abacus
    samples operators on the train chunks (optimization), picks a plan and runs it on the test chunks,
-3. writes one line to pz_runs.jsonl: the chosen plan, Palimpzest's cost at API prices, measured
+3. writes one line to pz_runs.jsonl: the chosen plan, Palimpzest's cost at the given prices, measured
    time and model switches per phase, prefix-cache counters, and F1 on the test contracts.
 """
 import hashlib
@@ -14,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from . import cuad, metrics, plans
+from . import calibrate, cuad, metrics, plans
 from .proxy import SwitchingProxy
 from .servers import ServerPool
 
@@ -26,6 +28,24 @@ def merge_predictions(records, preds):
         for name, spans in preds.get(r["id"], {}).items():
             merged[name].extend(s for s in spans if s not in merged[name])
     return by_contract
+
+
+def token_prices(pool, cfg, pzc, out_dir):
+    """API prices from the config, or GPU prices measured once per experiment (kept in calibration.json,
+    so a resumed experiment uses the same prices)."""
+    if pzc["prices"] != "measured":
+        return pzc["prices"]
+    path = os.path.join(out_dir, "calibration.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    with open(pzc["train"]) as f:
+        train = [json.loads(line) for line in f]
+    prices = calibrate.measure(pool, cfg["models"], train, pzc["calibration"], pzc.get("max_tokens") or 2048,
+                               pzc.get("optimizer", {}).get("max_workers", 8))
+    with open(path, "w") as f:
+        json.dump(prices, f, indent=2)
+    return prices
 
 
 def run(cfg, out_dir, env):
@@ -58,6 +78,8 @@ def run(cfg, out_dir, env):
         for name in cfg["models"]:
             pool.activate(name)
             plans.chat(pool.url(name), name, "Hello", 8)
+        prices = token_prices(pool, cfg, pzc, out_dir)
+        prices = {n: {k: prices[n][k] for k in ("usd_per_input_token", "usd_per_output_token")} for n in cfg["models"]}
         proxy.start()
 
         for i, (spec, rep, run_id) in enumerate(todo, 1):
@@ -65,7 +87,7 @@ def run(cfg, out_dir, env):
             before = {n: metrics.snapshot(pool.url(n)) for n in cfg["models"]}
             pool.reset_counters()
             proxy.n_capped = proxy.n_truncated = 0
-            models = {n: {"hf_id": cfg["models"][n]["hf_id"], **pzc["prices"][n]} for n in cfg["models"]}
+            models = {n: {"hf_id": cfg["models"][n]["hf_id"], **prices[n]} for n in cfg["models"]}
             job = {"proxy_url": proxy.url(), "models": models, "policy": spec,
                    "test": pzc["test"], "train": pzc["train"], "n_records": pzc.get("n_records"),
                    "optimizer": pzc.get("optimizer", {})}
@@ -97,6 +119,7 @@ def run(cfg, out_dir, env):
                 **env,
                 "n_test_chunks": len(test_records),
                 "plan": res["plan"],
+                "prices": prices,
                 "api_cost_usd": {"optimization": res["optimization_cost"], "execution": res["plan_execution_cost"]},
                 "time_s": {"optimization": res["optimization_time"], "execution": res["plan_execution_time"],
                            "wall": wall},
@@ -112,7 +135,7 @@ def run(cfg, out_dir, env):
             with open(results_path, "a") as f:
                 f.write(json.dumps(row) + "\n")
             print(f"[{i}/{len(todo)}] {spec}: {wall:.0f} s, F1 {row['quality']['f1']:.3f}, "
-                  f"API ${res['plan_execution_cost']:.4f}, {pool.n_switches} switches", flush=True)
+                  f"cost ${res['plan_execution_cost']:.4f}, {pool.n_switches} switches", flush=True)
     finally:
         proxy.stop()
         pool.stop_all()

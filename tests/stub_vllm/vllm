@@ -8,6 +8,7 @@ Implements /health, /metrics, /sleep, /wake_up, /reset_prefix_cache, /tokenize a
 import json
 import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Category names for Palimpzest-format answers: from the repository, or from the working
@@ -68,6 +69,8 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.environ["STUB_LOG"], "a") as f:
                 f.write(json.dumps({"port": port, "chars": len(body),
                                     "max_tokens": json.loads(body).get("max_tokens")}) + "\n")
+        if (req.get("max_tokens") or 0) > 1:
+            time.sleep(float(os.environ.get("STUB_DECODE_S", "0")))   # lets tests tell prefill from decode time
         state["queries"] += 100
         state["hits"] += 50
         content = "ok"
