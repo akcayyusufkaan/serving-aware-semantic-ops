@@ -1,0 +1,52 @@
+# Abacus (Palimpzest 1.5.3) with both models awake on one large GPU, as behind an API: no sleep
+# mode, no model switches; the proxy forwards every request at once. Otherwise as
+# configs/cuad_pz.yaml (cuad-25-pz-full, one L4): same chunks, policies, API list prices, sample
+# budget and max_workers (kept at 8 for comparability, although the larger KV caches could take more).
+experiment: cuad-25-pz-colocated
+output_dir: /results
+models:
+  llama:
+    hf_id: meta-llama/Llama-3.1-8B-Instruct
+    port: 8001
+    gpu_memory_utilization: 0.45
+  qwen:
+    hf_id: Qwen/Qwen2.5-7B-Instruct
+    port: 8002
+    gpu_memory_utilization: 0.45
+vllm:
+  colocate: true               # both servers awake, no sleep mode, no model switches
+  gpu_memory_utilization: 0.45
+  max_model_len: 8192
+  enforce_eager: false
+  env: {}
+repeats: 1
+palimpzest:
+  test: /data/cuad_25.jsonl
+  train: /data/cuad_train_25.jsonl
+  labels: /data/cuad_25_labels.json
+  n_records: null          # all 160 test chunks
+  proxy_port: 8000
+  # Output limit added by the proxy: Palimpzest sets none, and on 2026-11-15 single Llama answers
+  # filled most of the 9,040-token KV cache (358 requests timed out). The control experiment uses 768
+  # for about 20 categories; this operator extracts 41.
+  max_tokens: 2048
+  python: /opt/pz/bin/python
+  policies:
+  - {kind: maxquality}
+  - {kind: mincost}
+  - {kind: mintime}
+  # USD per token, Together AI serverless list prices (model pages, checked 2026-11-15):
+  # Llama 3.1 8B Instruct Turbo 0.18 / 0.18 and Qwen2.5 7B Instruct Turbo 0.30 / 0.30 per 1M input / output tokens.
+  prices:
+    llama: {usd_per_input_token: 1.8e-7, usd_per_output_token: 1.8e-7}
+    qwen: {usd_per_input_token: 3.0e-7, usd_per_output_token: 3.0e-7}
+  optimizer:
+    k: 6
+    j: 4
+    # 20 as in the pilot (cuad-25-pz-pilot): with 50, MinCost alone was estimated at about 6 hours.
+    sample_budget: 20
+    seed: 0
+    # Concurrent requests from Palimpzest. Llama's KV cache holds about 9,000 tokens (2-3 requests);
+    # with 32 workers requests queued past the client's 600 s timeout (2026-11-15).
+    max_workers: 8
+    allow_rag_reduction: false

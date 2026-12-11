@@ -35,9 +35,15 @@ if gcloud secrets describe hf-token > /dev/null 2>&1; then
     --role=roles/secretmanager.secretAccessor > /dev/null
 fi
 
-CONFIG_URL="gs://${BUCKET}/configs/$(basename "$CONFIG")"
-gcloud storage cp "$CONFIG" "$CONFIG_URL"
-EXP=$(python3 -c "import yaml; print(yaml.safe_load(open('$CONFIG'))['experiment'])")
+# CONFIG may list several configs (space-separated); the VM runs them in order.
+CONFIG_URL=""
+EXPS=""
+for C in $CONFIG; do
+  U="gs://${BUCKET}/configs/$(basename "$C")"
+  gcloud storage cp "$C" "$U"
+  CONFIG_URL="${CONFIG_URL:+$CONFIG_URL }$U"
+  EXPS="$EXPS $(python3 -c "import yaml; print(yaml.safe_load(open('$C'))['experiment'])")"
+done
 
 if [ "${SKIP_BUILD:-0}" = "1" ] && [ "${RETRY:-0}" = "1" ]; then
   # Keep trying for up to 3 hours on Cloud Build; Cloud Shell can be closed.
@@ -59,5 +65,5 @@ cat <<MSG
 
 The VM deletes itself after uploading results and is stopped after $MAX_RUN in any case. To check:
   gcloud compute instances list                                 # empty = VM gone
-  gcloud storage cat gs://$BUCKET/results/$EXP/runs.jsonl | wc -l
+  gcloud storage ls gs://$BUCKET/results/   # experiments:$EXPS
 MSG

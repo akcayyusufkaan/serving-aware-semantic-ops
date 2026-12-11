@@ -2,7 +2,8 @@
 # GCE startup script. Settings come from instance metadata:
 #   semops-image     image to run (Artifact Registry)
 #   semops-bucket    GCS bucket name for data/ and results/
-#   semops-config    config path inside the image, or a gs:// URL (default: configs/cuad.yaml)
+#   semops-config    config paths inside the image or gs:// URLs, space-separated and run in order
+#                    on this VM (default: configs/cuad.yaml)
 #   semops-on-finish delete (default) | stop | none: what the VM does after uploading results
 # Uses the GPU when one is present. Startup scripts run on every boot, so a restarted
 # spot VM pulls earlier results back and the runner skips finished runs.
@@ -41,13 +42,22 @@ docker pull "$IMAGE"
 gcloud storage rsync -r "$RESULTS" "$WORK/results" 2> /dev/null || true
 gcloud storage rsync -r "gs://${BUCKET}/data" "$WORK/data" 2> /dev/null || true
 
-# A config in GCS overrides the one baked into the image, so config changes need no rebuild.
+# Configs in GCS override the ones baked into the image, so config changes need no rebuild.
 CONFIG_MOUNT=()
-if [[ "$CONFIG" == gs://* ]]; then
-  gcloud storage cp "$CONFIG" "$WORK/run_config.yaml"
-  CONFIG_MOUNT=(-v "$WORK/run_config.yaml:/app/run_config.yaml:ro")
-  CONFIG=/app/run_config.yaml
-fi
+RUN_CONFIGS=()
+I=0
+for C in $CONFIG; do
+  if [[ "$C" == gs://* ]]; then
+    I=$((I + 1))
+    gcloud storage cp "$C" "$WORK/run_config_$I.yaml"
+    CONFIG_MOUNT+=(-v "$WORK/run_config_$I.yaml:/app/run_config_$I.yaml:ro")
+    C=/app/run_config_$I.yaml
+  fi
+  RUN_CONFIGS+=("$C")
+done
+MACHINE_TYPE=$(curl -sf -H "Metadata-Flavor: Google" \
+  http://metadata.google.internal/computeMetadata/v1/instance/machine-type | awk -F/ '{print $NF}')
+export MACHINE_TYPE
 
 HF_TOKEN=$(gcloud secrets versions access latest --secret=hf-token 2> /dev/null || true)
 export HF_TOKEN
@@ -76,15 +86,21 @@ MEM_PID=$!
 # Results every 10 minutes, so a run stopped by MAX_RUN still leaves what it finished in GCS.
 ( while sleep 600; do gcloud storage rsync -r "$WORK/results" "$RESULTS" > /dev/null 2>&1; done ) &
 SYNC_PID=$!
-docker run --rm "${GPU_ARGS[@]}" --ipc=host \
-  -v "$WORK/hf-cache:/models" \
-  -v "$WORK/results:/results" \
-  -v "$WORK/data:/data:ro" \
-  "${CONFIG_MOUNT[@]}" \
-  -e HF_TOKEN -e RUN_ENV=gcp -e IMAGE_DIGEST="$IMAGE" \
-  "$IMAGE" --config "$CONFIG" 2>&1 | tee "$LOG"
-STATUS=${PIPESTATUS[0]}
-echo "harness exited with status $STATUS"
+STATUS=0
+for C in "${RUN_CONFIGS[@]}"; do
+  echo "== config $C on $MACHINE_TYPE" | tee -a "$LOG"
+  docker run --rm "${GPU_ARGS[@]}" --ipc=host \
+    -v "$WORK/hf-cache:/models" \
+    -v "$WORK/results:/results" \
+    -v "$WORK/data:/data:ro" \
+    "${CONFIG_MOUNT[@]}" \
+    -e HF_TOKEN -e RUN_ENV=gcp -e IMAGE_DIGEST="$IMAGE" -e MACHINE_TYPE \
+    "$IMAGE" --config "$C" 2>&1 | tee -a "$LOG"
+  S=${PIPESTATUS[0]}
+  echo "harness exited with status $S for $C" | tee -a "$LOG"
+  [ "$S" -ne 0 ] && STATUS=$S
+  gcloud storage rsync -r "$WORK/results" "$RESULTS" > /dev/null 2>&1
+done
 
 kill "$MEM_PID" "$SYNC_PID" 2> /dev/null
 # Kernel messages (e.g. the OOM killer) and memory state, for diagnosing failed runs.

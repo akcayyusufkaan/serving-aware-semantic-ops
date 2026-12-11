@@ -6,7 +6,8 @@ requested model (putting the awake one to sleep) and forwards the request.
 Switching policy: the awake model keeps being served while requests for it arrive, so concurrent
 requests are batched; once a request for another model has waited HOLD_S seconds, new requests for
 the awake model are held back, and the switch happens when the in-flight ones have finished.
-Switch count and time are kept by the pool.
+Switch count and time are kept by the pool. With a colocated pool (every model awake) requests are
+forwarded at once.
 
 max_tokens: requests that set no output limit get this one. Palimpzest sends none, so a model that
 keeps repeating spans generates until the context is full (minutes per request on a small KV cache).
@@ -56,6 +57,9 @@ class SwitchingProxy:
 
     def _acquire(self, model):
         with self.cond:
+            if self.pool.colocate:
+                self.inflight += 1
+                return
             arrived = time.monotonic()
             self.waiting.setdefault(model, []).append(arrived)
             while True:

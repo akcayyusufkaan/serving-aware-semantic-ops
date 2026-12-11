@@ -24,10 +24,12 @@ def load_config(path):
 
 
 def run_matrix(cfg):
-    """One Run per (plan, strategy, repeat)."""
+    """One Run per (plan, strategy, repeat). `repeats` is a number or a number per strategy."""
+    reps = cfg["repeats"]
     runs = []
-    for plan, strategy, rep in itertools.product(cfg["plans"], cfg["strategies"], range(cfg["repeats"])):
-        key = f'{cfg["experiment"]}|{plan}|{strategy}|{rep}|{cfg["_hash"]}'
-        run_id = hashlib.sha1(key.encode()).hexdigest()[:12]
-        runs.append(Run(plan, strategy, rep, run_id))
+    for plan, strategy in itertools.product(cfg["plans"], cfg["strategies"]):
+        for rep in range(reps[strategy] if isinstance(reps, dict) else reps):
+            key = f'{cfg["experiment"]}|{plan}|{strategy}|{rep}|{cfg["_hash"]}'
+            run_id = hashlib.sha1(key.encode()).hexdigest()[:12]
+            runs.append(Run(plan, strategy, rep, run_id))
     return runs

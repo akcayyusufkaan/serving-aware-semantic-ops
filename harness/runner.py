@@ -28,6 +28,7 @@ def env_info(cfg):
         vllm_version = None
     return {
         "env": os.environ.get("RUN_ENV", "unknown"),  # set by the launcher
+        "machine_type": os.environ.get("MACHINE_TYPE"),   # GCE machine type, set by the VM startup script
         "image_digest": os.environ.get("IMAGE_DIGEST"),
         "gpu_name": gpu,
         "vllm_version": vllm_version,
@@ -106,6 +107,8 @@ def main():
                 "switch_time_s": pool.switch_time_s,
                 "usage": usage,
                 "prefix_cache": {n: metrics.delta(before[n], after[n]) for n in cfg["models"]},
+                "latency": {n: metrics.latency(before[n], after[n]) for n in cfg["models"]},
+                "colocated": pool.colocate,
                 "quality": workloads.evaluate(cfg["workload"], records, states, [op["name"] for op in ops]),
                 "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }

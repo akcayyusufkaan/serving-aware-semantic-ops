@@ -1,0 +1,51 @@
+# Smoke test for colocate mode on a large GPU (A100 80GB or RTX PRO 6000): both 8B-class models
+# start awake on one GPU with 45% of its memory each, and every plan runs batched and naive.
+# Checks that both servers fit and start, that no model switch happens, and that latency metrics
+# (TTFT, TPOT) are filled. Takes minutes once the models are downloaded.
+experiment: smoke-colocated
+output_dir: /results
+
+workload:
+  name: inline
+  texts:
+    - "Absolutely loved it, best movie of the year."
+    - "Boring and way too long."
+    - "The acting was brilliant."
+    - "I walked out halfway through."
+    - "A heartwarming story, highly recommend."
+    - "Terrible script, worse direction."
+
+models:
+  llama: {hf_id: meta-llama/Llama-3.1-8B-Instruct, port: 8001, gpu_memory_utilization: 0.45}
+  qwen:  {hf_id: Qwen/Qwen2.5-7B-Instruct, port: 8002, gpu_memory_utilization: 0.45}
+
+vllm:
+  colocate: true                # both servers awake, no sleep mode, no model switches
+  gpu_memory_utilization: 0.45
+  max_model_len: 2048
+  enforce_eager: false
+  env: {}
+
+max_tokens: 32
+max_concurrency: 8
+
+plans:
+  all_llama:
+    - {op: map, name: sentiment, model: llama, prompt: "Is this review positive or negative? Answer with one word.\nReview: {text}"}
+    - {op: map, name: summary, model: llama, prompt: "Summarize this review in five words: {text}"}
+  all_qwen:
+    - {op: map, name: sentiment, model: qwen, prompt: "Is this review positive or negative? Answer with one word.\nReview: {text}"}
+    - {op: map, name: summary, model: qwen, prompt: "Summarize this review in five words: {text}"}
+  mixed:
+    - {op: map, name: sentiment, model: qwen, prompt: "Is this review positive or negative? Answer with one word.\nReview: {text}"}
+    - {op: map, name: summary, model: llama, prompt: "Summarize this review in five words: {text}"}
+  moa:
+    - op: moa
+      name: sentiment
+      proposers: [llama, qwen]
+      aggregator: llama
+      prompt: "Is this review positive or negative? Answer with one word.\nReview: {text}"
+      aggregate_prompt: "Two assistants answered whether this review is positive or negative:\n{proposals}\nReview: {text}\nGive the final answer in one word."
+
+strategies: [naive, batched]
+repeats: 3

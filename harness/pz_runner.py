@@ -129,6 +129,8 @@ def run(cfg, out_dir, env):
                 "requests_capped": proxy.n_capped,
                 "responses_truncated": proxy.n_truncated,
                 "prefix_cache": {n: metrics.delta(before[n], after[n]) for n in cfg["models"]},
+                "latency": {n: metrics.latency(before[n], after[n]) for n in cfg["models"]},
+                "colocated": pool.colocate,
                 "quality": cuad.score(labels, merge_predictions(test_records, preds)),
                 "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }

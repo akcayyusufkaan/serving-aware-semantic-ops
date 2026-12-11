@@ -84,6 +84,7 @@ rankings are compared with Kendall's tau and two Pareto frontiers.
 | `harness/workloads.py` | Workload loading and quality evaluation |
 | `harness/cuad.py` | CUAD categories, answer parsing and scoring (matches Abacus's `cuad-demo.py`) |
 | `scripts/prepare_cuad.py` | Builds the CUAD workload: contract selection, chunking, labels |
+| `scripts/analyze.py` | Tables and figures from all result files (`results/analysis/`): API vs GPU cost, Kendall tau, Pareto frontier |
 | `harness/runner.py` | Entry point, resume and result writing |
 | `harness/proxy.py` | One OpenAI-compatible endpoint for both models; wakes the requested model, batches concurrent requests |
 | `harness/pz_runner.py` | Abacus experiment: per policy, runs Palimpzest against the proxy and records plan, API cost, GPU time, switches, F1 |
@@ -193,10 +194,25 @@ the remaining time per completion token, times the VM price, become the model's 
 token prices. They are written to `results/<experiment>/calibration.json` (reused on resume) and to
 the `prices` field of every row.
 
+### Both models awake (colocated)
+
+With `vllm.colocate: true` every server stays awake, as behind an API: no sleep mode, no model
+switches, and the proxy forwards requests at once. Each model gets its own share of one large GPU
+(`gpu_memory_utilization` under the model) or its own GPU (`gpu: <index>`). Every row also records
+per-model latency from vLLM's `/metrics` (`latency`: TTFT, TPOT, queue, prefill and decode time as
+summed seconds and request counts) and the VM's `machine_type`. `MACHINE` may list several machine
+types, tried in order in every zone, and `CONFIG` several configs, run in order on one VM:
+
+```bash
+PROJECT=<project-id> CONFIG="configs/cuad_pz_colocated.yaml configs/cuad_colocated.yaml" \
+  MACHINE="a2-ultragpu-1g g4-standard-48" VM=semops-big MAX_RUN=10h RETRY=1 ./launch/gcp_gpu_run.sh
+```
+
 To test without a GPU, with Palimpzest installed in a separate environment:
 
 ```bash
 PATH=$PWD/tests/stub_vllm:$PATH python3 tests/test_proxy.py
+PATH=$PWD/tests/stub_vllm:$PATH python3 tests/test_colocate.py
 ```
 
 ## Output

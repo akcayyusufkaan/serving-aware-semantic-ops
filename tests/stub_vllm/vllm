@@ -25,7 +25,7 @@ max_model_len = int(sys.argv[sys.argv.index("--max-model-len") + 1]) if "--max-m
 
 def n_tokens(req):
     return len(json.dumps(req.get("messages", []))) // 4   # rough stand-in for the tokenizer
-state = {"queries": 0, "hits": 0, "asleep": False}
+state = {"queries": 0, "hits": 0, "asleep": False, "requests": 0}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,7 +42,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/metrics":
             self._send((f'vllm:prefix_cache_queries_total{{model_name="stub"}} {state["queries"]}\n'
-                        f'vllm:prefix_cache_hits_total{{model_name="stub"}} {state["hits"]}\n').encode())
+                        f'vllm:prefix_cache_hits_total{{model_name="stub"}} {state["hits"]}\n'
+                        f'vllm:time_to_first_token_seconds_sum{{model_name="stub"}} {0.01 * state["requests"]}\n'
+                        f'vllm:time_to_first_token_seconds_count{{model_name="stub"}} {state["requests"]}\n').encode())
         else:
             self._send(b"ok")
 
@@ -71,6 +73,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "max_tokens": json.loads(body).get("max_tokens")}) + "\n")
         if (req.get("max_tokens") or 0) > 1:
             time.sleep(float(os.environ.get("STUB_DECODE_S", "0")))   # lets tests tell prefill from decode time
+        state["requests"] += 1
         state["queries"] += 100
         state["hits"] += 50
         content = "ok"
