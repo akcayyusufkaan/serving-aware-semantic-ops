@@ -23,6 +23,9 @@ cfg = {"models": {"a": {"hf_id": "x", "port": 8111, "gpu_memory_utilization": 0.
 tmp = tempfile.mkdtemp()
 pool = ServerPool(cfg, tmp)
 assert "--enable-sleep-mode" not in pool._cmd("a") and "0.45" in pool._cmd("a")
+assert "--kv-cache-memory-bytes" not in pool._cmd("a")
+cfg["models"]["b"]["kv_cache_memory_bytes"] = 1184890880
+assert pool._cmd("b")[pool._cmd("b").index("--kv-cache-memory-bytes") + 1] == "1184890880"
 pool.start_all()
 proxy = SwitchingProxy(pool, 8110)
 proxy.start()

@@ -6,6 +6,9 @@ offloaded to CPU memory and the KV cache is dropped.
 `vllm.colocate: true`: every server stays awake, as behind an API, and there are no model switches.
 Each model then needs its own `gpu_memory_utilization` (a share of one large GPU) or its own `gpu`
 (an index into the VM's GPUs); per-model values override the `vllm` section.
+
+`kv_cache_memory_bytes` (per model or in `vllm`) fixes the KV cache size in bytes; vLLM then
+ignores gpu_memory_utilization for that server. Used to give a large GPU the KV cache of a small one.
 """
 import os
 import subprocess
@@ -39,6 +42,9 @@ class ServerPool:
             "--gpu-memory-utilization", str(m.get("gpu_memory_utilization", v["gpu_memory_utilization"])),
             "--max-model-len", str(v["max_model_len"]),
         ]
+        kv_bytes = m.get("kv_cache_memory_bytes", v.get("kv_cache_memory_bytes"))
+        if kv_bytes:
+            cmd += ["--kv-cache-memory-bytes", str(int(kv_bytes))]
         if not self.colocate:
             cmd.append("--enable-sleep-mode")
         if v.get("enforce_eager"):
