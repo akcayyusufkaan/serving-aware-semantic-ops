@@ -1,0 +1,30 @@
+{
+  "llama": {
+    "usd_per_input_token": 3.4842095804587976e-08,
+    "usd_per_output_token": 3.2171760720137523e-06,
+    "measured": {
+      "n_chunks": 40,
+      "workers": 8,
+      "max_tokens": 2048,
+      "prefill_s": 9.412545259999888,
+      "full_s": 165.60260988599998,
+      "prompt_tokens": 86088,
+      "completion_tokens": 15471,
+      "gpu_usd_per_hour": 1.147208384
+    }
+  },
+  "qwen": {
+    "usd_per_input_token": 3.2164123245264695e-08,
+    "usd_per_output_token": 2.973618779331865e-06,
+    "measured": {
+      "n_chunks": 40,
+      "workers": 8,
+      "max_tokens": 2048,
+      "prefill_s": 8.720585583000002,
+      "full_s": 182.9652853839998,
+      "prompt_tokens": 86400,
+      "completion_tokens": 18673,
+      "gpu_usd_per_hour": 1.147208384
+    }
+  }
+}

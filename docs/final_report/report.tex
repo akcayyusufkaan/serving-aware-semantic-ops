@@ -1,0 +1,1219 @@
+\documentclass[a4paper,12pt]{report}
+\usepackage{styles/fbe_tez}
+\usepackage[utf8x]{inputenc} % To use Unicode (e.g. Turkish) characters
+\renewcommand{\labelenumi}{(\roman{enumi})}
+\usepackage{amsmath, amsthm, amssymb}
+ % Some extra symbols
+\usepackage[bottom]{footmisc}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{longtable}
+\graphicspath{{figures/}} % Graphics will be here
+
+\usepackage{multirow}
+\usepackage{subfigure}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+
+% Title Page
+\title{CMPE 491 \\ Serving-Aware Cost Modeling for Semantic Operators}
+\author{
+Yusuf Kaan Akçay \\ \\
+Advisor: \\
+Assoc. Prof. Atay Özgövde
+}
+\date{}
+\maketitle{}
+\pagenumbering{roman}
+\tableofcontents
+
+%======================================================================
+\chapter{INTRODUCTION}
+\pagenumbering{arabic}
+
+LLM-powered query processing systems expose \emph{semantic operators}: map, filter, join or
+extract steps whose logic is a natural-language instruction executed by a large language model
+(LLM). Palimpzest \cite{palimpzest} and LOTUS \cite{lotus} are two such systems. Because a query can
+be executed in many ways (different models per operator, ensembles such as Mixture-of-Agents,
+different prompt strategies), these systems include a cost-based optimizer. Abacus
+\cite{russo2025abacus}, the optimizer of Palimpzest, estimates the quality, cost and latency of
+candidate operators by sampling them on a validation set and chooses a plan for a user policy such as
+``maximize quality'' or ``minimize cost''.
+
+The cost model is additive: an operator costs its input and output tokens times the model's API
+price, and a plan costs the sum of its operators. This is accurate for a pay-per-token API. It is not
+obviously accurate when an organization serves open models on its own GPUs, for example for privacy
+reasons or at high volume. There, the cost is GPU time, and GPU time for the same tokens depends on
+(i)~how many requests the server can batch together, (ii)~how many prompt tokens are served from the
+prefix cache, and (iii)~whether the model a step needs is already in GPU memory. Liu et
+al.~\cite{liu2025optimizing} showed that reordering the rows and columns of an LLM query increases
+prefix-cache reuse and speeds it up by up to 3.4$\times$ without changing the token count, an effect a
+token-based estimate cannot see.
+
+This project measures how far the two cost views diverge. We built a portable harness that serves
+two open models (Llama-3.1-8B-Instruct and Qwen2.5-7B-Instruct) with vLLM and ran two experiments on
+the CUAD contract-review benchmark: four manually specified plans under two execution strategies,
+and the plans that Abacus itself chooses. Both experiments were run in two serving setups. In the
+\emph{memory-constrained} setup the two models share one NVIDIA L4 (24\,GB) and only one is awake at
+a time, through vLLM's sleep mode. In the \emph{unconstrained} setup both models stay awake on one
+NVIDIA RTX PRO 6000 (96\,GB), as they would behind an API. A control run on the larger GPU, with each
+model's KV cache limited to its size on the L4, separates the effect of memory from that of GPU
+speed.
+
+The main findings are the following.
+\begin{enumerate}
+\item In both setups the plan that is cheapest at API prices is not the cheapest on the GPU; the two
+rankings of the four control plans have Kendall's $\tau = 0.00$.
+\item The plan Abacus chooses to minimize cost costs about half as much as its maximum-quality plan
+at API prices. On the GPU it costs 63\% more in the memory-constrained setup and 6\% less in the
+unconstrained one, with an F1 of 0.54 against 0.68--0.72.
+\item Giving Abacus per-token prices measured on the GPU does not change its choice.
+\item The gap between the two models on the L4 comes from KV-cache capacity, which a fixed price per
+token cannot express. With the KV caches limited to their L4 sizes, the larger GPU shows the same
+cost ratio between the two models as the L4 (1.57), and is 5.7--5.8 times faster for every plan.
+\item Execution order alone changes GPU time by 8--13$\times$ at identical token cost.
+\end{enumerate}
+
+\section{Broad Impact}
+
+Organizations that run LLM-based data processing choose between paying an API per token and serving
+open models on their own hardware. Semantic query optimizers are built for the first case. If their
+plans are far from optimal in the second case, a self-hosting organization pays for it in GPU time,
+energy and latency without the optimizer noticing. Quantifying this gap tells system builders whether
+optimizers need a serving-aware cost model, and tells practitioners which plan choices (one model
+versus several, operator-by-operator execution) matter most when they self-host.
+
+The measurement harness is open source and runs the same Docker image on a laptop or a cloud VM,
+with launchers for a Slurm cluster and Kubernetes, so the experiments can be repeated on other GPUs
+and models.
+
+\section{Ethical Considerations}
+
+\begin{itemize}
+\item \textbf{Data.} CUAD \cite{hendrycks2021cuad} consists of commercial contracts that were filed
+publicly; it contains no data collected from individuals for this project, and no user data is
+processed.
+\item \textbf{Models.} Only openly released model weights are used: Llama-3.1-8B-Instruct under the
+Llama 3.1 Community License (access granted through Hugging Face) and Qwen2.5-7B-Instruct under
+Apache 2.0.
+\item \textbf{Resources.} GPU time costs money and energy. Every cloud run is limited by a maximum run
+duration, VMs delete themselves after a run, and a billing guard disables the project's billing once
+the free credits are used up.
+\item \textbf{Secrets.} The Hugging Face access token is kept in a secret manager and never stored in
+code or configuration files.
+\item \textbf{Use of AI tools.} The literature search and screening, parts of the implementation and
+the writing of this report were carried out with the help of an AI assistant (Claude); all results
+reported here come from our own measurements.
+\end{itemize}
+
+%======================================================================
+\chapter{PROJECT DEFINITION AND PLANNING}
+
+\section{Project Definition}
+
+\textbf{Research question.} Does a semantic query plan that is optimal under API pricing remain
+optimal when executed on a self-hosted vLLM server, and if not, how far do the two cost views
+diverge?
+
+The project tests three hypotheses (Table~\ref{table:hypotheses}). The deliverables are the
+measurement harness, the integration of Abacus with self-hosted models, the measurements on CUAD,
+and an analysis comparing the plans ranked by API cost with the plans ranked by GPU cost.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Hypotheses.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+& Hypothesis & Test \\
+\midrule
+H1 & The self-hosted cost of multi-model plans (mixed, Mixture-of-Agents) depends on execution order; switching models per record can push them off the Pareto frontier. & Run the same plan record by record and operator by operator; compare GPU time and model switches. \\
+H2 & Running operators that share a model back to back increases prefix-cache reuse, which an additive cost model ignores. & Measure prefix-cache hits and GPU time with the token count fixed. \\
+H3 & Plans ranked by API cost and by GPU cost are ordered differently. & Kendall's $\tau$ between the two rankings; compare the two Pareto frontiers. \\
+\bottomrule
+\end{tabularx}
+\label{table:hypotheses}
+\end{center}
+\end{table}
+
+\section{Project Planning}
+
+\subsection{Project Time and Resource Estimation}
+
+Table~\ref{table:timeline} lists the work packages and their status.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Work packages.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}Xll@{}}
+\toprule
+Work package & Period & Status \\
+\midrule
+Literature review & October 2026 & Done \\
+vLLM measurement tooling (laptop GPU) & October 2026 & Done \\
+Portable harness, GCP pipeline, billing guard & November 2026 & Done \\
+First measurements on the L4 (0.5B and 8B models) & November 2026 & Done \\
+CUAD workload, prompts and F1 & November 2026 & Done \\
+CUAD control experiment (pilot and full run) & November 2026 & Done \\
+Abacus integration with self-hosted models & November 2026 & Done \\
+Abacus runs (pilot, then all three policies) & November 2026 & Done \\
+Measured GPU token prices for Abacus & November 2026 & Done \\
+Repeats, KV-cache experiments, single-server baseline & November--December 2026 & Done \\
+Second serving setup (both models awake), TTFT and TPOT & December 2026 & Done \\
+KV-cache limit test on the larger GPU, L4 re-run with latency metrics & December 2026 & Done \\
+Final analysis, final report, poster & December 2026 & Done \\
+Serving-aware cost model and plan selector & CMPE 492 & Planned \\
+\bottomrule
+\end{tabularx}
+\label{table:timeline}
+\end{center}
+\end{table}
+
+\textbf{Compute.} All GPU experiments run on Google Cloud. The memory-constrained setup uses a
+\code{g2-standard-16} VM (one NVIDIA L4 with 24\,GB, 16 vCPUs, 64\,GB RAM), whose on-demand price is
+1.147\,USD per hour \cite{gcppricing}. The unconstrained setup uses a \code{g4-standard-48} VM (one
+NVIDIA RTX PRO 6000 with 96\,GB, 48 vCPUs, 180\,GB RAM), whose on-demand price is 4.50\,USD per hour
+\cite{gcppricing}. The recorded runs add up to about 22 hours on the L4 and 2.4 hours on the RTX PRO 6000.
+This counts run time only, without VM start-up, model download and the part of the first Abacus run
+that hit its time limit, so the total spent is higher, on the order of 40\,USD. This is an estimate
+from run durations, not a billing figure. The work is covered by Google Cloud's free-trial credit of
+300\,USD.
+
+\textbf{Software.} vLLM 0.30.0, Palimpzest 1.5.3, Python, Docker, Google Cloud (Compute Engine,
+Cloud Build, Artifact Registry, Cloud Storage, Secret Manager). Model weights are downloaded from
+Hugging Face.
+
+\subsection{Success Criteria}
+
+\begin{enumerate}
+\item Each of H1--H3 is supported or rejected by measurements on CUAD, with the run data and
+configuration published so that the result can be reproduced.
+\item The plans Abacus chooses for its three policies (MaxQuality, MinCost, MinTime) are executed on
+the self-hosted models, and their GPU cost is compared with their API cost and with the control
+experiment.
+\item Quality is measured with the same F1 as Abacus, so that our numbers are comparable with its
+paper.
+\item The harness runs unchanged on at least two environments (a laptop GPU and a cloud GPU).
+\end{enumerate}
+
+\subsection{Risk Analysis}
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Risks.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}XX@{}}
+\toprule
+Risk & Mitigation \\
+\midrule
+L4 GPUs are out of stock in a zone (observed often). & VM creation retries six zones in two regions every 10 minutes for up to 3 hours. \\
+Cloud cost exceeds the free credit. & Billing guard disables billing automatically; every VM has a maximum run duration and deletes itself. \\
+Two models do not fit on one 24\,GB GPU. & Sleep mode keeps one model's weights in CPU memory; the GPU memory share was tuned (0.85). \\
+A run is interrupted (preemption, time limit). & Deterministic run IDs: a restarted run skips finished runs; results are uploaded every 10 minutes. \\
+Abacus integration breaks on self-hosted models (it assumes one vLLM model and API prices). & Runtime patches, each tested against a stub vLLM server before GPU runs. \\
+Abacus runs take longer than planned (observed: 6\,h were not enough). & Pilot runs on a subset first; output-token limit and fewer concurrent requests. \\
+A GPU that holds both models needs quota a new cloud project does not have (observed: on-demand quota 0 for A100, H100 and RTX PRO 6000). & A CPU quota increase was requested and granted, and the runs used the project's spot quota for one RTX PRO 6000; interrupted runs resume. \\
+\bottomrule
+\end{tabularx}
+\label{table:risks}
+\end{center}
+\end{table}
+
+%======================================================================
+\chapter{RELATED WORK}
+
+We followed the citation trees of the two papers this project builds on \cite{liu2025optimizing,
+russo2025abacus} three levels deep on Semantic Scholar (56 direct citations, about 2,170 papers in
+total), filtered them by keyword, and read the closest $\sim$20 papers.
+
+Two lines of work exist side by side (Table~\ref{table:related}). Systems that \emph{choose} a plan
+do not model the serving state of the GPU (which model is loaded, what is cached); systems that
+\emph{execute} LLM workloads efficiently on GPUs take the plan as given. We found no work that
+measures this gap for semantic operator optimizers. The contribution of this project is therefore a
+measurement, not a new system.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Closest related work.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Work & Side & Relation to this project \\
+\midrule
+Halo \cite{halo} & Execution & Cost model covers prefill/decode, cache sharing and model loading, but takes the model assignment as given. \\
+Kalypso \cite{kalypso} & Execution & Shares KV cache across semantic operators; single model, no plan choice. \\
+Helium \cite{helium} & Execution & Cache- and batch-aware scheduling; single model. \\
+MOSAIC \cite{mosaic} & Execution & Schedules Mixture-of-Agents on limited GPUs; no plan choice. \\
+Stretto \cite{stretto} & Plan choice & Models operator cost by measured time; no model switching, no API vs.\ GPU comparison. \\
+BlendSQL v0.1.0 \cite{blendsql} & Plan choice & Compares open models on a local GPU with APIs; rule-based optimizer. \\
+NeurEngine \cite{aixdb} & Vision & Names model placement outside the optimizer as an open problem. \\
+Akillioglu \cite{akillioglu2025} & Vision & Proposes a cost model that includes KV-cache hits; SQL, single model. \\
+Yildiz et al. \cite{multimodelsched} & Switching & Report 4--5\,s to reload an 8B model. \\
+\bottomrule
+\end{tabularx}
+\label{table:related}
+\end{center}
+\end{table}
+
+%======================================================================
+\chapter{METHODOLOGY}
+
+\section{Two Experiments}
+
+\textbf{Control experiment (fixed plans).} We specify four plans and two execution strategies
+ourselves (Table~\ref{table:plans}). Because we choose the plans, we can isolate the effect of
+batching, prefix caching and model switching. Its results also serve as the reference for
+interpreting the plans Abacus chooses.
+
+\textbf{Main experiment (Abacus).} We give Abacus the API list prices of the two models and let it
+choose a plan for each policy (MaxQuality, MinCost, MinTime). We then execute the chosen plan on the
+self-hosted server and measure its GPU time.
+
+\textbf{Measured prices.} As a follow-up to the main experiment, we replace the API list prices
+given to Abacus with per-token prices measured on our GPU and let it choose the MinCost plan again
+(Section~\ref{sec:prices}). This tests whether better constants are enough, or whether the form of
+the cost model is the problem.
+
+In every experiment, each plan is priced twice: tokens $\times$ API list price, and measured GPU time
+$\times$ hourly GPU price. The two rankings are compared with Kendall's $\tau$ and two Pareto frontiers
+(quality against each cost).
+
+\section{Two Serving Setups}
+\label{sec:setups}
+
+Both experiments were run in two setups (Table~\ref{table:setups}). The first is a small self-hosted
+deployment: two models share one 24\,GB GPU, so only one can be awake. The second matches the
+situation behind an API, where every model is always loaded. It was added after the first results, to
+see which of them depend on sharing a small GPU. Chunks, prompts, plans, output limits, concurrency,
+the vLLM version and the harness are the same in both. As a control, the control experiment was also
+run in the second setup with each server's KV cache limited to its size in the first
+(Section~\ref{sec:explain}).
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{The two serving setups. KV-cache sizes are those reported in the vLLM logs of the control
+experiment.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+& Memory-constrained & Unconstrained \\
+\midrule
+VM & \code{g2-standard-16} & \code{g4-standard-48} \\
+GPU & one NVIDIA L4, 24\,GB & one NVIDIA RTX PRO 6000, 96\,GB \\
+Models in GPU memory & one awake; the other asleep, weights in host RAM & both awake \\
+GPU memory share per server & 0.85 & 0.45 each \\
+KV cache, Llama / Qwen (tokens) & 9,040 / 33,024 & 200,752 / 469,104 \\
+Model switches & about 3\,s each & none \\
+On-demand VM price & 1.147\,USD per hour & 4.50\,USD per hour \\
+\bottomrule
+\end{tabularx}
+\label{table:setups}
+\end{center}
+\end{table}
+
+\section{Models and Prices}
+
+The models are Llama-3.1-8B-Instruct and Qwen2.5-7B-Instruct. API prices are Together AI list
+prices: 0.18\,USD per million tokens for Llama-3.1-8B and 0.30\,USD for Qwen2.5-7B-Instruct-Turbo,
+for both input and output \cite{togetherllama, togetherqwen}. The GPU price is the on-demand price
+of the whole VM, not only of the GPU: 1.147\,USD per hour for \code{g2-standard-16}
+\cite{gcppricing} and 4.50\,USD per hour for \code{g4-standard-48} \cite{gcppricing}. The runs on the
+RTX PRO 6000 used a spot VM, because the project has no on-demand quota for that GPU; they are priced
+at the on-demand rate here so that the two setups are comparable. GPU cost counts the time a run
+occupies the GPU, not idle time.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Plans and execution strategies of the control experiment.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Plan & Definition \\
+\midrule
+\code{all\_llama} & Both operators run on Llama. \\
+\code{all\_qwen} & Both operators run on Qwen. \\
+\code{mixed} & One model per operator (operator A on Qwen, operator B on Llama). \\
+\code{moa} & Operator A on Qwen; operator B as Mixture-of-Agents: Llama and Qwen propose, Llama aggregates. \\
+\midrule
+Strategy & Definition \\
+\midrule
+\code{naive} & Record by record; switches the model whenever the next step needs the other one. \\
+\code{batched} & Operator by operator; each model is woken once and processes all records. \\
+\bottomrule
+\end{tabularx}
+\label{table:plans}
+\end{center}
+\end{table}
+
+Single-model plans never switch models, so their naive/batched gap isolates batching and caching;
+for multi-model plans the switch cost comes on top.
+
+\section{Workload: CUAD}
+
+CUAD \cite{hendrycks2021cuad} is a legal contract-review dataset with 41 clause categories (for
+example parties, governing law, non-compete) annotated as text spans. We select 25 test contracts
+exactly as Abacus's CUAD demo does (titles shuffled with seed 0) and split them into chunks of at
+most 4,000 characters, giving 160 chunks; 99\% of the labeled spans fall inside a single chunk. For
+Abacus's sampling we prepare 25 training contracts the same way (313 chunks). In the control
+experiment the 41 categories are extracted by two operators (21 and 20 categories); in the Abacus
+experiment by Abacus's own single operator over all 41.
+
+Quality is precision, recall and F1 with Abacus's span matching: a prediction matches a label when
+their Jaccard similarity is at least 0.15 (for Parties a substring also counts), and predictions are
+merged per contract.
+
+\section{What Is Held Fixed and What Is Measured}
+
+Held fixed: the configuration (its hash is stored with every run), GPU type, vLLM version (0.30.0),
+image digest, temperature 0 in the control experiment, and an empty prefix cache with the first
+model awake at the start of every run. Measured: wall-clock GPU time, number and duration of model
+switches, prompt, completion and cached tokens per model, prefix-cache queries and hits from vLLM's
+\code{/metrics} endpoint, and F1. Since the second setup the harness also records, per run and
+model, the latency histograms that vLLM exposes: time to first token (TTFT), time per output token
+(TPOT), queue, prefill and decode time \cite{vllmmetrics}. The earlier runs on the L4 predate this;
+the control experiment was run once more on the L4 to obtain them (Section~\ref{sec:explain}).
+
+%======================================================================
+\chapter{REQUIREMENTS SPECIFICATION}
+
+The system is an experiment harness used by one researcher; its use cases are shown in
+Figure~\ref{fig:usecase}.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  uc/.style={ellipse, draw, minimum width=5.4cm, minimum height=1.05cm, inner sep=1pt, font=\footnotesize, align=center},
+  actor/.style={font=\small, align=center}]
+\node[actor] (r) at (0,0) {\Large$\bigcirc$\\[-2pt]\rule{0.4pt}{0.6cm}\\Researcher};
+\node[uc] (u1) at (6, 2.6) {Define an experiment\\(models, plans, strategies)};
+\node[uc] (u2) at (6, 1.3) {Run it on a laptop, GCP,\\TRUBA or Kubernetes};
+\node[uc] (u3) at (6, 0.0) {Resume an\\interrupted run};
+\node[uc] (u4) at (6,-1.3) {Run Abacus on\\self-hosted models};
+\node[uc] (u5) at (6,-2.6) {Collect and\\analyze results};
+\draw (3.0,-3.35) rectangle (9.0,3.35);
+\node[font=\small\itshape, anchor=south] at (6,3.35) {Measurement harness};
+\foreach \u in {u1,u2,u3,u4,u5} \draw (r.east) -- (\u.west);
+\end{tikzpicture}
+\caption{Use cases of the measurement harness.}
+\label{fig:usecase}
+\end{figure}
+
+\textbf{Functional requirements.}
+\begin{enumerate}
+\item Start one vLLM server per model and keep exactly one awake on a shared GPU, or keep all of
+them awake when the GPU is large enough.
+\item Execute every (plan, strategy, repeat) combination of a configuration from the same starting
+state, and record time, model switches, tokens, prefix-cache counters, latency metrics and F1 for
+each.
+\item Skip finished runs when restarted.
+\item Run Palimpzest/Abacus against the self-hosted models and record the plan it chooses, its API
+cost and the measured GPU cost.
+\item Measure per-token GPU prices and give them to Abacus in place of API prices.
+\end{enumerate}
+
+\textbf{Non-functional requirements.}
+\begin{enumerate}
+\item Reproducibility: the same image and configuration give the same setup on every environment;
+the configuration hash, vLLM version and image digest are stored with every result.
+\item Cost control: cloud runs are bounded in time and spending.
+\item No secrets in the code or configuration.
+\end{enumerate}
+
+%======================================================================
+\chapter{DESIGN}
+
+\section{Information Structure}
+
+The harness has no database. Each run appends one JSON record to \code{runs.jsonl} (control
+experiment) or \code{pz\_runs.jsonl} (Abacus); Table~\ref{table:record} lists the fields of a
+control-experiment record.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Fields of one run record (\code{runs.jsonl}).}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Field & Meaning \\
+\midrule
+\code{run\_id}, \code{plan}, \code{strategy}, \code{repeat} & Which run; \code{run\_id} is a hash of experiment, plan, strategy, repeat and configuration \\
+\code{env}, \code{gpu\_name}, \code{vllm\_version}, \code{image\_digest}, \code{config\_hash} & Where and with what it ran \\
+\code{wall\_time\_s} & GPU time of the run \\
+\code{n\_model\_switches}, \code{switch\_time\_s} & Sleep/wake count and time \\
+\code{usage} & Prompt, completion and cached tokens per model \\
+\code{prefix\_cache} & Prefix-cache queries and hits per server \\
+\code{quality} & Precision, recall, F1 and the number of unparsable answers \\
+\code{latency} & Per model: summed seconds and request counts of TTFT, TPOT, queue, prefill and decode time (runs since December) \\
+\code{colocated}, \code{machine\_type} & Whether all models were awake; the VM type (runs since December) \\
+\bottomrule
+\end{tabularx}
+\label{table:record}
+\end{center}
+\end{table}
+
+\section{Information Flow}
+
+Figure~\ref{fig:flow} shows how a cloud run flows from the researcher's command to the results.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, align=center, font=\small, minimum width=3.6cm, minimum height=1cm},
+  lab/.style={font=\scriptsize},
+  >={Stealth}]
+\node[box] (l) at (0,0) {Launcher\\(Cloud Shell)};
+\node[box] (cb) at (5.5,0) {Cloud Build\\build image, create VM};
+\node[box] (gcs) at (0,-2.2) {Cloud Storage\\configs, data, results};
+\node[box] (vm) at (5.5,-2.2) {GPU VM\\startup script};
+\node[box] (c) at (5.5,-4.4) {Container: runner\\+ two vLLM servers};
+\draw[->] (l) -- node[lab, above]{source} (cb);
+\draw[->] (l) -- node[lab, left]{config} (gcs);
+\draw[->] (cb) -- (vm);
+\draw[->] (gcs) -- node[lab, above]{config, data} (vm);
+\draw[->] (vm) -- node[lab, right]{runs} (c);
+\draw[->] (c.west) -| node[lab, below, pos=0.25]{results every 10 min} (gcs.south);
+\end{tikzpicture}
+\caption{Information flow of a cloud run. The VM deletes itself after uploading the final results.}
+\label{fig:flow}
+\end{figure}
+
+Inside the container, a run of the control experiment wakes the model each step needs, sends its
+requests, and records the counters. In the Abacus experiment, Palimpzest sends requests for both
+models to a proxy, which wakes the requested model and forwards the request to its server. When all
+models are awake, the proxy only forwards.
+
+\section{System Design}
+
+Table~\ref{table:modules} lists the modules of the harness.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Modules of the harness.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Module & Responsibility \\
+\midrule
+\code{config.py} & Loads the YAML configuration, builds the run matrix and run IDs \\
+\code{servers.py} & Starts the vLLM servers; sleep/wake and timed model switches, or all servers awake \\
+\code{metrics.py} & Reads prefix-cache counters and latency histograms from \code{/metrics} \\
+\code{calibrate.py} & Measures per-token GPU prices for Abacus \\
+\code{plans.py} & Executes a plan under the naive or batched strategy \\
+\code{workloads.py}, \code{cuad.py} & Loads the workload; CUAD categories, answer parsing and F1 \\
+\code{runner.py} & Entry point: resume, run, write results \\
+\code{proxy.py} & One OpenAI-compatible endpoint for both models; wakes the requested model \\
+\code{pz\_runner.py}, \code{pz\_query.py} & Abacus experiment: runs Palimpzest against the proxy and records the results \\
+\code{launch/} & Launchers for Docker, GCP, TRUBA (Slurm) and Kubernetes \\
+\code{scripts/analyze.py} & Builds the tables and figures of this report from the result files \\
+\bottomrule
+\end{tabularx}
+\label{table:modules}
+\end{center}
+\end{table}
+
+%======================================================================
+\chapter{IMPLEMENTATION AND TESTING}
+
+\section{Implementation}
+
+\textbf{Harness.} The runner starts one vLLM server per model and keeps exactly one awake using
+vLLM's sleep mode \cite{kwon2023vllm}: a sleeping server moves its weights to CPU memory and drops its
+KV cache, so the two models share one 24\,GB L4. In colocated mode sleep mode is off: every server
+stays awake with its own share of GPU memory and no switches occur. A per-model option sets the size
+of the KV cache in bytes (vLLM's \code{--kv-cache-memory-bytes}). Every (plan, strategy, repeat)
+combination is run from the same starting state and appended as one JSON line.
+
+\textbf{Abacus integration.} Palimpzest 1.5.3 runs in its own Python environment inside the image.
+Running Abacus on self-hosted models needed six changes, all applied at runtime without modifying the
+installed package:
+\begin{enumerate}
+\item Palimpzest allows only one vLLM model per query; this check is lifted.
+\item vLLM models are priced at zero; they receive the API list prices from our configuration.
+\item Palimpzest records zero input tokens for vLLM models, so cost estimates counted only output
+tokens. We count every prompt token at the input price, as an API without a cache discount would.
+\item The default validator calls an OpenAI model; ours scores sampled outputs against the CUAD
+labels of the training chunks.
+\item Palimpzest sets no output-token limit. The proxy adds one to requests without a limit: 2,048
+tokens, or fewer when the prompt leaves less room in the context (introduced after the first run;
+Section~\ref{sec:abacusres}).
+\item Model priors (MMLU-Pro score, speed) are predicted from the Hugging Face model ID rather than
+the short served name, which had given both models the same prior.
+\end{enumerate}
+
+\textbf{Measured token prices.} On request, the harness measures what an input and an output token
+cost on the GPU before Abacus runs. Each model, alone on the GPU and with as many requests in flight
+as Palimpzest sends (8), processes 40 training chunks twice: once limited to one output token and
+once in full. The time of the first pass divided by its prompt tokens gives the input price, and the
+remaining time divided by the output tokens gives the output price, both multiplied by the VM price
+per second. The prices are stored with the results and reused when a run is resumed.
+
+\textbf{Latency metrics.} The harness reads each server's \code{/metrics} before and after every run
+and stores the differences of the TTFT, TPOT, queue, prefill and decode histograms (sum and count).
+Their ratio is the mean per request.
+
+\section{Testing}
+
+\begin{itemize}
+\item \textbf{Stub vLLM server.} A small server that implements the vLLM endpoints the harness uses
+and rejects requests sent to a sleeping server. The run matrix, switch counts and resume logic, and
+the whole Abacus pipeline, were tested against it before any GPU run.
+\item \textbf{Proxy test.} 300 concurrent requests for two models through the proxy: no request may
+reach a sleeping server, unknown models are rejected, and the output limit is added and lowered for
+long prompts.
+\item \textbf{Colocated mode.} 200 concurrent requests for two models with both servers awake: no
+switch may occur, the latency metrics must be filled, and the KV-cache option must reach the
+server's command line.
+\item \textbf{F1.} Our implementation agreed with Abacus's \code{evaluate\_entry} on 3,000 random
+cases.
+\item \textbf{Measurement checks.} On a laptop GPU (RTX 3050 Ti, 4\,GB) and on the L4, the
+per-request cached-token counts and vLLM's server-wide prefix-cache counters agreed in every run.
+\item \textbf{Launch scripts.} The VM startup script was tested with stand-ins for the cloud tools
+before it was used on a GPU VM.
+\end{itemize}
+
+\section{Deployment}
+
+The harness is one Docker image: the official vLLM image plus the harness and a separate Palimpzest
+environment. Model weights and access tokens are not part of the image. A cloud run is started from
+Cloud Shell with one command, for example:
+
+\begin{verbatim}
+PROJECT=<project-id> CONFIG=configs/cuad.yaml MACHINE=g2-standard-16 \
+  RETRY=1 ./launch/gcp_gpu_run.sh
+\end{verbatim}
+
+The launcher uploads the configuration to Cloud Storage and starts a Cloud Build job that builds the
+image and creates the GPU VM (Figure~\ref{fig:flow}). \code{MACHINE} selects the VM type, and
+\code{CONFIG} may list several configurations to run one after another on the same VM. VMs have no external IP; spending is capped by
+a budget that disables billing. The same image runs locally with \code{launch/local.sh}. Launch
+files for TRUBA (\code{launch/truba.sbatch}) and Kubernetes (\code{launch/k8s\_job.yaml}) are
+included but were not used for the results in this report. The code and a README
+with these instructions are available at
+\url{https://github.com/akcayyusufkaan/serving-aware-semantic-ops}.
+
+%======================================================================
+\chapter{RESULTS}
+
+All runs use vLLM 0.30.0. Sections~\ref{sec:small}--\ref{sec:kv} use the memory-constrained setup
+(one NVIDIA L4) and Section~\ref{sec:second} the unconstrained one (one NVIDIA RTX PRO 6000). Every
+number is computed by \code{scripts/analyze.py} from the result files of the runs (\code{runs.jsonl}
+and \code{pz\_runs.jsonl} under \code{results/}); each table names the experiments it comes from.
+
+\section{First Measurements on a Small Workload}
+\label{sec:small}
+
+A small test workload (six reviews, two operators, 3 repeats differing by less than 1\%) with the two
+models showed the effects most clearly (Table~\ref{table:smoke}). One model switch takes 3.03\,s, and
+under the naive strategy switches account for 89--91\% of the run time of the multi-model plans.
+Switching also discards the prefix cache: \code{mixed} under naive gets no cached prompt tokens,
+against 320 under batched.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Small test workload with Llama-3.1-8B and Qwen2.5-7B on the L4 (mean of 3 repeats).}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Plan & naive (s) & batched (s) & Ratio & Switch time, naive \\
+\midrule
+\code{all\_llama} & 4.92 & 0.99 & 5.0$\times$ & -- \\
+\code{all\_qwen}  & 4.28 & 0.91 & 4.7$\times$ & -- \\
+\code{mixed}      & 37.27 & 3.91 & 9.5$\times$ & 33.3\,s (89\%) \\
+\code{moa}        & 39.76 & 6.85 & 5.8$\times$ & 36.4\,s (91\%) \\
+\bottomrule
+\end{tabular}
+\label{table:smoke}
+\end{center}
+\end{table}
+
+These runs also exposed two constraints of serving two models on one L4. First, vLLM's memory budget
+(\code{gpu\_memory\_utilization}) must leave room for the sleeping server, which still holds about
+1.8\,GiB of GPU memory (0.80 left no KV cache for Llama, 0.90 did not fit, 0.85 works). Second, the
+runs failed on VMs with 32\,GB and 48\,GB of host RAM and succeeded with 64\,GB.
+
+\section{CUAD Control Experiment}
+\label{sec:control}
+
+A pilot on the first 40 chunks (6 contracts) confirmed the setup. The full run on all 160 chunks took
+7.7 hours of GPU time for its eight runs, and the four batched runs were then repeated twice.
+Table~\ref{table:cuad} gives the result: three runs per batched plan and one per naive plan.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{CUAD control experiment, 25 contracts (160 chunks), memory-constrained setup. Batched: mean
+and standard deviation of three runs; naive: one run. Cache hit is cached prompt tokens over prompt
+tokens. API cost is prompt and completion tokens times the list prices; GPU cost is GPU time times
+the hourly VM price. Source: \code{results/cuad-25}, \code{cuad-25-repeats}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Plan & Strategy & Time (s) & Switches & Cache hit & F1 & API (USD) & GPU (USD) \\
+\midrule
+\code{all\_qwen}  & batched & 349 $\pm$ 3   & 0   & 54\% & 0.665 & 0.155 & 0.111 \\
+\code{mixed}      & batched & 445 $\pm$ 2   & 1   & 54\% & 0.654 & 0.123 & 0.142 \\
+\code{all\_llama} & batched & 549 $\pm$ 7   & 0   & 55\% & 0.647 & 0.093 & 0.175 \\
+\code{moa}        & batched & 1,261 $\pm$ 7 & 3   & 47\% & 0.546 & 0.248 & 0.402 \\
+\midrule
+\code{all\_qwen}  & naive   & 4,055  & 0   & 54\% & 0.663 & 0.155 & 1.292 \\
+\code{all\_llama} & naive   & 4,374  & 0   & 55\% & 0.653 & 0.093 & 1.394 \\
+\code{mixed}      & naive   & 5,130  & 319 & 0\%  & 0.654 & 0.123 & 1.635 \\
+\code{moa}        & naive   & 11,526 & 639 & 0\%  & 0.555 & 0.247 & 3.673 \\
+\bottomrule
+\end{tabular}
+\label{table:cuad}
+\end{center}
+\end{table}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\textwidth]{strategies.pdf}
+\caption{GPU time of each plan under the two strategies on the L4 (first run of each). Both
+strategies use the same tokens, so the API cost of a plan is the same for both.}
+\label{fig:strategies}
+\end{figure}
+
+\textbf{Finding 1: the cheapest plan at API prices is not the cheapest on the GPU (H3).} At API
+prices the order is all-Llama, mixed, all-Qwen, MoA; on the GPU (batched) it is all-Qwen, mixed,
+all-Llama, MoA (Table~\ref{table:cuad}; left panel of Figure~\ref{fig:apigpu}). All-Llama costs 60\%
+of all-Qwen at API prices but takes 57\% more GPU time, while both plans use almost the same tokens
+(443k and 445k prompt tokens). The difference therefore comes from how fast each model is served, not
+from the token count; Section~\ref{sec:kv} traces most of it to the KV cache. Kendall's $\tau$
+between API cost and GPU cost is 0.00 for the batched plans and 0.33 for the naive ones, with only
+four plans per ranking.
+
+\textbf{Finding 2: execution order changes GPU time by an order of magnitude at identical API cost
+(H1).} Every plan uses the same tokens under both strategies, yet naive takes 8.0--11.6$\times$
+longer than batched (Figure~\ref{fig:strategies}). An API cost model assigns both the same cost.
+
+\textbf{Finding 3: at CUAD scale, switching is secondary to batching and caching (H1, H2).} Model
+switches take 17--19\% of the naive run time of the multi-model plans (974\,s and 1,950\,s), down from
+89--91\% on the small workload, because each record now carries far more work. The larger loss is
+that naive execution processes records one at a time, and that every switch empties the prefix cache:
+naive \code{mixed} and \code{moa} get no cache hits, against 47--54\% under batched.
+
+\textbf{Finding 4: Pareto frontiers.} With F1 against API cost, all-Llama, mixed and all-Qwen are on
+the frontier. With F1 against GPU cost (batched), all-Qwen dominates every other plan, so the
+frontier is a single point. MoA, which Abacus selected in all ten of its CUAD trials with API models
+\cite{russo2025abacus}, is dominated in both views here: it uses twice the tokens, has the lowest F1
+(0.55) and the longest GPU time.
+
+\textbf{Run-to-run variation.} The three runs of each batched plan differ little: the standard
+deviation of GPU time is at most 1.4\% of the mean, and the order of the four plans is the same in
+every repeat.
+
+\section{Abacus on the Self-Hosted Models}
+\label{sec:abacusres}
+
+A first run (sample budget 50, no output limit) completed only the MaxQuality policy before the VM
+reached its 6-hour limit, and 358 requests timed out. Llama's KV cache held 9,040 tokens, Palimpzest
+sets no output limit, and single answers that kept repeating spans filled most of that cache. Its
+numbers are not used. The proxy now limits output to 2,048 tokens and Palimpzest sends at most 8
+concurrent requests. After a pilot on 20 chunks, the full run used a sample budget of 20 with a
+frontier of $k=6$ operators and $j=4$ records per round (Table~\ref{table:abacus}).
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Plans chosen by Abacus at API list prices and executed in the memory-constrained setup
+(execution phase, 160 test chunks, one run per policy). MoA, Qwen: a Mixture-of-Agents operator in
+which Qwen proposes and aggregates. API cost is Palimpzest's own figure at the list prices. Source:
+\code{results/cuad-25-pz-full}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Policy & Chosen plan & API (USD) & Time (s) & GPU (USD) & GPU/API & F1 \\
+\midrule
+MaxQuality & MoA, Qwen & 0.527 & 2,591 & 0.826 & 1.57 & 0.684 \\
+MinCost    & single call, Llama & 0.267 & 4,221 & 1.345 & 5.05 & 0.539 \\
+MinTime    & single call, Llama & 0.272 & 4,482 & 1.428 & 5.24 & 0.536 \\
+\bottomrule
+\end{tabular}
+\label{table:abacus}
+\end{center}
+\end{table}
+
+\textbf{Abacus again chooses Mixture-of-Agents for quality.} As in all ten of its CUAD trials with
+API models \cite{russo2025abacus}, MaxQuality selected a Mixture-of-Agents operator.
+
+\textbf{MinCost's plan is cheaper only at API prices.} Against the MaxQuality plan it costs 49\% less
+at API prices and 63\% more on the GPU, with a lower F1 (0.54 against 0.68). On this GPU the
+MaxQuality plan is both cheaper and more accurate, so the plan chosen to minimize cost is dominated.
+
+\textbf{No constant converts one cost into the other.} The GPU cost is 1.57 times the API cost for
+the Qwen plan and 5.05 times for the Llama plan. Scaling API prices by a factor cannot repair the
+ranking.
+
+\textbf{MinTime chose the slowest plan.} Its plan took 4,482\,s against 2,591\,s for the MaxQuality
+plan. We did not investigate why Abacus's latency estimate preferred it.
+
+\textbf{Optimization is not free.} Sampling took 1,215 to 3,235\,s of GPU time per policy
+(0.39--1.03\,USD), the same order as executing the chosen plan.
+
+\textbf{Truncated answers.} Over optimization and execution together, 7 of 380 requests of the
+MaxQuality run and 44 of 692 and 47 of 655 requests of the two Llama runs were cut at the output
+limit. This lowers the F1 of the Llama plans and bounds their run time.
+
+\section{Measured Token Prices}
+\label{sec:prices}
+
+If the problem were only that API list prices are the wrong constants, per-token prices measured on
+our own GPU would fix it. We measured them as described in the implementation chapter
+(Table~\ref{table:prices}) and let Abacus choose the MinCost plan again.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Per-token prices measured on the L4 (40 training chunks, 8 requests in flight, prefix cache
+on) and the API list prices. Source: \code{results/cuad-25-pz-gpu/calibration.json}.}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{GPU, measured (USD per 1M tokens)} & \multicolumn{2}{c}{API list price} \\
+Model & Input & Output & Input & Output \\
+\midrule
+Llama-3.1-8B & 0.035 & 3.22 & 0.18 & 0.18 \\
+Qwen2.5-7B   & 0.032 & 2.97 & 0.30 & 0.30 \\
+\bottomrule
+\end{tabular}
+\label{table:prices}
+\end{center}
+\end{table}
+
+For Llama, 86,088 prompt tokens took 9.4\,s in the one-token pass, and the full pass took 165.6\,s
+for 15,471 output tokens: about 0.11\,ms per input token and 10.1\,ms per output token, a ratio of
+92. Qwen gives almost the same ratio. The API list prices of these two models charge input and
+output the same.
+
+With the measured prices, MinCost again chose the single-call Llama plan. Abacus estimated its
+execution cost at 0.706\,USD; the measured GPU cost was 1.185\,USD (3,717\,s), 68\% more, with an F1
+of 0.528. The Qwen plan of Table~\ref{table:abacus} costs 0.826\,USD on the same GPU. Correct
+constants were therefore not enough.
+
+Our interpretation is that a price per token is not a constant on this server. The prices were
+measured with each model alone and with requests of moderate length; in the real plan the answers are
+long and Llama's small KV cache limits how many of them run at once, so the same token takes longer.
+We did not measure concurrency inside this run. Section~\ref{sec:explain} later measures the
+waiting directly in the control experiment: with a KV cache of 9,040 tokens, Llama requests wait
+8.0\,s on average on the L4, while Qwen requests do not wait. The one-token pass was later replaced
+by the time to first token and time per output token that vLLM reports for real requests
+(Section~\ref{sec:second}).
+
+\section{KV-Cache Capacity}
+\label{sec:kv}
+
+Llama-3.1-8B stores 128\,KiB of keys and values per token (32 layers, 8 key-value heads) and
+Qwen2.5-7B 56\,KiB (28 layers, 4 key-value heads). With the same memory share next to the sleeping
+server, vLLM therefore gave Llama a KV cache of 9,040 tokens and Qwen one of 33,024 tokens, and fewer
+Llama requests can be processed at once. Two tests changed the size of Llama's cache
+(Table~\ref{table:kv}).
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{The all-Llama plan (batched) on the L4 with three KV-cache sizes. Source:
+\code{results/cuad-25}, \code{cuad-25-repeats}, \code{cuad-25-fp8}, \code{cuad-25-llama-solo}; cache
+sizes from the vLLM logs.}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Setup & KV cache (tokens) & Runs & Time (s) & F1 \\
+\midrule
+Both models on the L4, one awake & 9,040  & 3 & 549 $\pm$ 7 & 0.647 \\
+Same, FP8 KV cache               & 12,416 & 1 & 411         & 0.606 \\
+Llama alone on the L4            & 21,680 & 3 & 409 $\pm$ 2 & 0.656 \\
+\bottomrule
+\end{tabular}
+\label{table:kv}
+\end{center}
+\end{table}
+
+Storing the KV cache in FP8 cut the run time by 25\%, but it lowered Llama's F1 to 0.606 and made
+Qwen's answers unusable (315 of 320 could not be parsed), so we do not use it. Loading only Llama
+gives a cache 2.4 times larger without quantization and cut the run time by 26\% at the same F1.
+Both tests reach the same time with different cache sizes, so the benefit saturates once the cache
+holds the requests in flight.
+
+Of the 201\,s between all-Llama and all-Qwen in the shared setup, 141\,s (70\%) disappear with a
+larger cache. The ranking does not change: all-Llama alone costs 0.130\,USD against 0.111\,USD for
+all-Qwen. In the second test two things changed at once, the cache size and the absence of a sleeping
+server; the FP8 run, with Qwen asleep, reached the same time, which points to the cache.
+Section~\ref{sec:explain} tests this directly on the larger GPU.
+
+\section{Second Setup: Both Models Awake on a Larger GPU}
+\label{sec:second}
+
+The results so far share one condition: two models on a 24\,GB GPU, one awake at a time. Behind an
+API every model is always loaded. To see which findings depend on that condition, we repeated both
+experiments with both servers awake on one NVIDIA RTX PRO 6000 (96\,GB), each with 45\% of its
+memory. Llama's KV cache now holds 200,752 tokens and Qwen's 469,104, and there are no model
+switches. Chunks, prompts, plans, output limits and concurrency are unchanged.
+
+\subsection{Control experiment}
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{CUAD control experiment in the unconstrained setup. Batched: mean and standard deviation of
+three runs; naive: one run. GPU cost uses the on-demand VM price (4.50\,USD per hour). Source:
+\code{results/cuad-25-colocated}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Plan & Strategy & Time (s) & F1 & API (USD) & GPU (USD) & GPU/API \\
+\midrule
+\code{all\_qwen}  & batched & 60.6 $\pm$ 0.2  & 0.661 & 0.154 & 0.076 & 0.49 \\
+\code{mixed}      & batched & 63.6 $\pm$ 0.6  & 0.652 & 0.123 & 0.079 & 0.65 \\
+\code{all\_llama} & batched & 70.1 $\pm$ 0.8  & 0.651 & 0.093 & 0.088 & 0.95 \\
+\code{moa}        & batched & 149.5 $\pm$ 1.0 & 0.537 & 0.248 & 0.187 & 0.75 \\
+\midrule
+\code{all\_qwen}  & naive   & 762   & 0.666 & 0.154 & 0.952 & 6.16 \\
+\code{mixed}      & naive   & 781   & 0.659 & 0.123 & 0.976 & 7.93 \\
+\code{all\_llama} & naive   & 826   & 0.658 & 0.093 & 1.032 & 11.13 \\
+\code{moa}        & naive   & 1,816 & 0.547 & 0.248 & 2.270 & 9.16 \\
+\bottomrule
+\end{tabular}
+\label{table:cuad2}
+\end{center}
+\end{table}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\textwidth]{control_api_vs_gpu.pdf}
+\caption{API cost against GPU cost of the four control plans (batched) in the two setups. Points
+above the dashed line cost more on the GPU than at API list prices. In both setups the plans are
+ordered differently along the two axes.}
+\label{fig:apigpu}
+\end{figure}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\textwidth]{cost_ratio_llama_qwen.pdf}
+\caption{Cost of the all-Llama plan divided by the cost of the all-Qwen plan (batched): at API list
+prices, on the L4 (the three first runs and the re-run of Section~\ref{sec:explain}), on the larger
+GPU, and on the larger GPU with each KV cache limited to its size on the L4.}
+\label{fig:ratio}
+\end{figure}
+
+\textbf{The rankings still disagree.} The order of the four plans by GPU cost is the same as on the
+L4 (all-Qwen, mixed, all-Llama, MoA), and Kendall's $\tau$ against the API ranking is again 0.00
+(Table~\ref{table:cuad2}, Figure~\ref{fig:apigpu}).
+
+\textbf{The gap is much smaller.} All-Llama takes 16\% more GPU time than all-Qwen here, against
+57\% on the L4. As a ratio of costs, all-Llama over all-Qwen is 0.60 at API list prices, 1.57 on the
+L4 and 1.16 on the larger GPU (Figure~\ref{fig:ratio}). On the L4 with Llama loaded alone the same
+ratio is 1.17 (409\,s against 349\,s), which suggests that KV-cache capacity, not the speed of the
+GPU, accounts for the change; Section~\ref{sec:explain} tests this directly.
+
+\textbf{Execution order still matters.} Naive takes 11.8--12.6$\times$ longer than batched, with no
+model switches involved.
+
+\textbf{Absolute cost.} The batched plans run 5.8--8.4 times faster than on the L4. Although the VM
+costs 3.9 times more per hour, each plan costs less on the larger GPU, and less than at API list
+prices (GPU/API between 0.49 and 0.95). This counts only the time a run occupies the GPU; an idle GPU
+costs the same per hour.
+
+\subsection{TTFT and TPOT}
+
+In this setup the harness also records the latency histograms of vLLM (Table~\ref{table:latency}).
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Mean latency per request in the unconstrained setup, single-model plans. TTFT: time to first
+token; TPOT: time per output token. Batched: 16 requests in flight; naive: one. Source:
+\code{results/cuad-25-colocated}, vLLM \code{/metrics}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Model & Strategy & Requests & TTFT (ms) & TPOT (ms) & Queue (ms) & Decode (s) \\
+\midrule
+Llama-3.1-8B & batched & 960 & 99 & 13.8 & 0.0 & 3.08 \\
+Qwen2.5-7B   & batched & 960 & 92 & 12.9 & 0.0 & 2.69 \\
+Llama-3.1-8B & naive   & 320 & 42 & 11.4 & 0.0 & 2.54 \\
+Qwen2.5-7B   & naive   & 320 & 40 & 10.8 & 0.0 & 2.34 \\
+\bottomrule
+\end{tabular}
+\label{table:latency}
+\end{center}
+\end{table}
+
+\textbf{Requests do not wait.} Queue time is zero: with these cache sizes all 16 requests are
+processed at once.
+
+\textbf{Concurrency is almost free.} Going from one request to 16 raises TPOT only from 11.4 to
+13.8\,ms for Llama. Sixteen requests at 13.8\,ms per token produce about 13 times the tokens of one
+request at 11.4\,ms, close to the measured naive-to-batched ratio of 11.8.
+
+\textbf{Writing dominates.} A batched Llama request spends 0.10\,s until its first token and 3.08\,s
+decoding the rest. Per token, the TTFT divided by the mean prompt length (1,386 tokens) is
+0.07\,ms, against 13.8\,ms per output token: an output token takes about 190 times the GPU time of an
+input token (193 for Llama, 195 for Qwen; 376 with one request in flight). About 55\% of the prompt
+tokens come from the prefix cache, so a computed input token costs more than this figure suggests.
+The ratio is not directly comparable with the 92 of Section~\ref{sec:prices}, which was measured on
+the L4 with 8 requests in flight and a different method.
+
+\textbf{The two models cost almost the same per token.} Llama's TPOT is 7\% higher than Qwen's and it
+writes 5\% more output tokens (71,830 against 68,543), which together account for most of the remaining
+16\% gap. At API list prices Llama is 40\% cheaper.
+
+\subsection{Abacus}
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Plans chosen by Abacus at API list prices and executed in the unconstrained setup
+(execution phase, 160 test chunks, one run per policy). Source: \code{results/cuad-25-pz-colocated}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Policy & Chosen plan & API (USD) & Time (s) & GPU (USD) & GPU/API & F1 \\
+\midrule
+MaxQuality & MoA, Qwen & 0.525 & 465 & 0.581 & 1.11 & 0.720 \\
+MinCost    & single call, Llama & 0.244 & 438 & 0.547 & 2.24 & 0.541 \\
+MinTime    & single call, Llama & 0.305 & 562 & 0.703 & 2.31 & 0.517 \\
+\bottomrule
+\end{tabular}
+\label{table:abacus2}
+\end{center}
+\end{table}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=0.75\textwidth]{abacus_mincost_vs_maxquality.pdf}
+\caption{Cost of Abacus's MinCost plan relative to its MaxQuality plan, at API list prices and
+measured on the GPU, in the two setups.}
+\label{fig:mincost}
+\end{figure}
+
+\textbf{Abacus chose the same plans.} MaxQuality again selected Mixture-of-Agents with Qwen, and
+MinCost and MinTime a single Llama call (Table~\ref{table:abacus2}).
+
+\textbf{The promised saving does not materialize.} At API prices the MinCost plan costs 53\% less
+than the MaxQuality plan. On the GPU it costs 6\% less, while its F1 is 0.54 against 0.72
+(Figure~\ref{fig:mincost}). It is no longer more expensive, as it was on the L4, but the user gives
+up a quarter of the quality for almost no saving.
+
+\textbf{The two costs are still not proportional.} The GPU cost is 1.11 times the API cost for the
+Qwen plan and 2.24 times for the Llama plan.
+
+\textbf{MinTime again chose the slowest plan} (562\,s against 465\,s and 438\,s).
+
+\textbf{Single runs vary.} MinCost and MinTime chose the same kind of plan, yet their execution
+differs by 28\% in time and 25\% in API cost, that is, in the number of tokens the model wrote. The
+Abacus rows are single runs and should be read with that in mind. Of the requests of each run, 1 of
+380, 41 of 610 and 66 of 778 were cut at the output limit.
+
+\subsection{What explains the difference between the setups}
+\label{sec:explain}
+
+The setups differ in three things at once: the speed of the GPU, the memory available to each model,
+and the absence of a sleeping server. The way time and cost are measured is not among them: in every
+experiment they are the wall-clock time of the run and that time multiplied by the VM price, and the
+latency metrics are recorded in addition. Two further runs separate the three factors.
+
+\textbf{L4 re-run.} The control experiment was repeated once on the L4 (batched) with the current
+harness. The run times are 545, 353, 445 and 1,253\,s against earlier means of 549, 349, 445 and
+1,261\,s, all within 1.3\%. The changes made to the harness for the second setup therefore did not
+change what is measured, and the L4 now has latency metrics as well.
+
+\textbf{KV-cache limit on the larger GPU.} The control experiment was run on the RTX PRO 6000 with
+both models awake, exactly as in Table~\ref{table:cuad2}, except that each server's KV cache was
+limited to its size on the L4: 9,040 tokens for Llama and 33,024 for Qwen, as confirmed in the vLLM
+logs. The GPU, the absence of sleep mode and everything else are those of the unconstrained setup
+(Table~\ref{table:kvlimit}).
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Run time of the batched control plans (seconds) on the L4, on the RTX PRO 6000, and on the
+RTX PRO 6000 with the KV caches limited to their L4 sizes. Means of three runs, with the standard
+deviation for the new runs. Source: \code{results/cuad-25}, \code{cuad-25-repeats},
+\code{cuad-25-colocated}, \code{cuad-25-colocated-kvlimit}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Plan & L4 & RTX & RTX, limited & Effect of limit & L4 / limited & F1, limited \\
+\midrule
+\code{all\_qwen}  & 349   & 60.6  & 61.4 $\pm$ 0.3  & $+1\%$  & 5.7 & 0.660 \\
+\code{mixed}      & 445   & 63.6  & 77.1 $\pm$ 0.2  & $+21\%$ & 5.8 & 0.647 \\
+\code{all\_llama} & 549   & 70.1  & 96.4 $\pm$ 1.4  & $+37\%$ & 5.7 & 0.644 \\
+\code{moa}        & 1,261 & 149.5 & 218.5 $\pm$ 1.8 & $+46\%$ & 5.8 & 0.526 \\
+\bottomrule
+\end{tabular}
+\label{table:kvlimit}
+\end{center}
+\end{table}
+
+\textbf{The limit alone restores the L4 ratio.} With the limited caches all-Llama takes 96.4\,s and
+all-Qwen 61.4\,s, a ratio of 1.57, the same as on the L4 (549\,s against 349\,s, 1.57) and far from
+the 1.16 of the same GPU without the limit (Figure~\ref{fig:ratio}). Qwen's time does not change: its
+33,024 tokens already hold the 16 requests in flight. Every plan that uses Llama slows down by
+21--46\%. F1 changes by about 0.01 at most (Table~\ref{table:cuad2}), and Kendall's $\tau$ against the
+API ranking is again 0.00.
+
+\textbf{At equal cache sizes the larger GPU is uniformly faster.} With the limit, the RTX PRO 6000
+is 5.7--5.8 times faster than the L4 for all four plans. A factor that is the same for every plan
+cannot change the ratio between plans. The speed of the GPU therefore explains the lower absolute
+times but not the smaller gap between the models, and the sleeping server of the L4 setup is not
+needed to explain it either.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Mean latency per request of the single-model plans (batched, 16 requests in flight). L4: one
+model awake; RTX: RTX PRO 6000 with both models awake; limited: KV caches at their L4 sizes. Source:
+\code{results/cuad-25-l4-metrics} (one run), \code{cuad-25-colocated-kvlimit} and
+\code{cuad-25-colocated} (three runs each), vLLM \code{/metrics}.}
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Setup & Model & TTFT (ms) & Queue (ms) & TPOT (ms) & Decode (s) \\
+\midrule
+L4            & Llama-3.1-8B & 8,529 & 7,956 & 78.5 & 17.44 \\
+              & Qwen2.5-7B   & 576   & 80    & 73.1 & 15.74 \\
+RTX, limited  & Llama-3.1-8B & 1,499 & 1,408 & 13.5 & 3.03 \\
+              & Qwen2.5-7B   & 89    & 0     & 12.9 & 2.73 \\
+RTX           & Llama-3.1-8B & 99    & 0     & 13.8 & 3.08 \\
+              & Qwen2.5-7B   & 92    & 0     & 12.9 & 2.69 \\
+\bottomrule
+\end{tabular}
+\label{table:latency2}
+\end{center}
+\end{table}
+
+\textbf{The mechanism is waiting, not slower tokens.} Table~\ref{table:latency2} shows where the time
+goes. A request occupies about 1,610 tokens of KV cache (1,386 prompt tokens and about 225 output
+tokens on average), so a cache of 9,040 tokens holds five or six of the 16 Llama requests in flight;
+this is an estimate from mean lengths. The others wait in the queue: 1.4\,s per request on the RTX
+PRO 6000 with the limit and 8.0\,s on the L4, in both cases about 46\% of the decode time. Once a
+request is admitted it runs as fast as without the limit (TPOT 13.5 against 13.8\,ms). Because
+additional concurrent requests cost almost nothing, the requests that wait are lost throughput. Qwen
+requests do not wait in any setup beyond 0.08\,s. Per output token, the L4 is 5.7--5.8 times slower
+than the RTX PRO 6000 for both models (78.5 against 13.5\,ms and 73.1 against 12.9\,ms), the same
+factor as for whole runs.
+
+\textbf{Summary.} In the control experiment, the smaller gap between the models in the second setup
+is explained by KV-cache memory per model. The speed of the GPU scales all plans alike, and the
+measurement method is the same throughout. The ratio of 1.16 that remains with ample memory is the
+per-token difference between the two models described above.
+
+\textbf{The Abacus plans show the same pattern.} The Abacus runs were not repeated under the limit,
+but the runs of Tables~\ref{table:abacus} and~\ref{table:abacus2} can be compared plan by plan.
+Between the two setups the MaxQuality plan, which uses only Qwen, became 5.6 times faster (2,591\,s
+to 465\,s). This is the factor measured above for the GPU alone. The two plans that use only Llama
+became 9.6 and 8.0 times faster (MinCost, 4,221\,s to 438\,s; MinTime, 4,482\,s to 562\,s). The
+additional speed-up appears only for Llama, the model whose KV cache is too small on the L4, and it
+is what moves the MinCost plan from 63\% more expensive than the MaxQuality plan to 6\% cheaper.
+This evidence is indirect. The Abacus runs are single runs, Abacus sends 8 requests at once where
+the control experiment sends 16, and its answers are longer, so the size of the effect need not equal
+the 37\% of the control experiment.
+
+%======================================================================
+\chapter{CONCLUSION}
+
+\textbf{Hypotheses.} Table~\ref{table:verdict} summarizes the outcome.
+
+\begin{table}[thbp]
+\vskip\baselineskip
+\caption{Outcome of the hypotheses.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+& Outcome & Evidence \\
+\midrule
+H1 & Supported & Naive execution takes 8.0--11.6$\times$ (L4) and 11.8--12.6$\times$ (RTX PRO 6000) longer than batched at identical API cost. Model switches are 89--91\% of the naive run time on the small workload and 17--19\% on CUAD. \\
+H2 & Supported in direction & Multi-model plans executed record by record get no prefix-cache hits on the L4 (0\% against 47--54\%). The effect of cache hits on GPU time was not separated from that of batching. \\
+H3 & Supported & Kendall's $\tau$ between the API-cost and GPU-cost rankings of the batched plans is 0.00 in both setups (four plans). \\
+\bottomrule
+\end{tabularx}
+\label{table:verdict}
+\end{center}
+\end{table}
+
+\textbf{Conclusions.}
+\begin{enumerate}
+\item Pricing plans by tokens times API price ranks them differently from GPU cost, on a small GPU
+shared by two models and on a large GPU that holds both.
+\item The saving that API prices promise does not carry over. Abacus's MinCost plan should cost half
+of its MaxQuality plan; on the GPU it saves 6\% when memory is ample and costs 63\% more when it is
+not, at clearly lower quality in both cases.
+\item What a token costs depends on how it is served: whether it is read or written, how many
+requests the KV cache can hold, and the order of execution. Measured per-token prices did not change
+Abacus's choice. A cost model for self-hosted serving needs terms for these, not better constants.
+\item The size of the effect depends on the serving setup, and specifically on the KV-cache memory
+each model gets. The large differences of the first setup come from the small cache Llama receives on
+a shared 24\,GB GPU: limiting the caches to the same sizes on a GPU that is 5.7 times faster gives
+the same ratio between the models. With ample memory the two models cost nearly the same per token
+and the disagreement that remains is the one built into the API price list.
+\end{enumerate}
+
+\textbf{Success criteria.} Criteria 1, 2 and 4 are met: each hypothesis is assessed on CUAD with
+published run data and configurations, the plans Abacus chooses for its three policies were executed
+and costed in two setups, and the harness ran unchanged on a laptop GPU and on two kinds of cloud
+GPU. Criterion 3 is met in part: quality uses the span matching of Abacus's CUAD demo, but our
+contracts are split into chunks for 8B-class models, so our F1 values are not directly comparable
+with those in the Abacus paper.
+
+\textbf{Limitations.}
+\begin{itemize}
+\item One workload (CUAD) and two models of similar size. The findings may not hold for other tasks,
+larger models, or models that produce reasoning tokens.
+\item The Abacus results are one run per policy, with a sample budget of 20 (the Abacus paper uses 50
+for CUAD) and an output limit of 2,048 tokens that cut some answers. Two runs that chose the same
+kind of plan differed by 28\% in time.
+\item The KV-cache limit was applied to the control plans. For the Abacus plans the same explanation
+rests on the speed-up of each plan between the two setups, not on a run under the limit.
+\item On the L4, TTFT and TPOT come from a single batched run of the control experiment; the naive
+strategy and the Abacus runs on the L4 have no latency metrics.
+\item GPU cost is the on-demand price of the whole VM times the run time. It ignores idle time, and
+the second setup ran on a spot VM priced here at the on-demand rate.
+\item Each ranking has four plans, so Kendall's $\tau$ is a weak statistic; the per-plan comparison
+is the main evidence.
+\item The control plans use our own prompts (two operators of about 20 categories) and the Abacus
+plans use Palimpzest's (one operator for all 41), so F1 across the two groups is not a like-for-like
+comparison.
+\item The cause of the host-RAM failures on smaller VMs, of the invalid Qwen output with an FP8 KV
+cache, and of MinTime choosing the slowest plan has not been identified.
+\end{itemize}
+
+\textbf{Future work.}
+\begin{enumerate}
+\item A serving-aware cost model and a plan selector built on it, the subject planned for CMPE 492.
+\item Token prices derived from the TTFT and TPOT of the requests Abacus really sends, and
+throughput as a function of the number of requests in flight.
+\item Models that produce reasoning tokens, and multimodal models.
+\item Quantized weights, so that both models stay awake on one small GPU.
+\end{enumerate}
+
+\bibliographystyle{styles/fbe_tez_v11}
+\bibliography{references}
+
+\end{document}
