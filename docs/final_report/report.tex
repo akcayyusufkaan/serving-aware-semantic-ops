@@ -208,9 +208,10 @@ paper.
 \item The harness runs unchanged on at least two environments (a laptop GPU and a cloud GPU).
 \end{enumerate}
 
+\clearpage
 \subsection{Risk Analysis}
 
-\begin{table}[thbp]
+\begin{table}[h!]
 \vskip\baselineskip
 \caption{Risks.}
 \begin{center}
@@ -397,6 +398,7 @@ Figure~\ref{fig:usecase}.
 
 \begin{figure}[h!]
 \centering
+\linespread{1}\selectfont
 \begin{tikzpicture}[
   uc/.style={ellipse, draw, minimum width=5.4cm, minimum height=1.05cm, inner sep=1pt, font=\footnotesize, align=center},
   actor/.style={font=\small, align=center}]
@@ -410,6 +412,7 @@ Figure~\ref{fig:usecase}.
 \node[font=\small\itshape, anchor=south] at (6,3.35) {Measurement harness};
 \foreach \u in {u1,u2,u3,u4,u5} \draw (r.east) -- (\u.west);
 \end{tikzpicture}
+\linespread{1.5}\selectfont
 \caption{Use cases of the measurement harness.}
 \label{fig:usecase}
 \end{figure}
@@ -606,7 +609,7 @@ image and creates the GPU VM (Figure~\ref{fig:flow}). \code{MACHINE} selects the
 a budget that disables billing. The same image runs locally with \code{launch/local.sh}. Launch
 files for TRUBA (\code{launch/truba.sbatch}) and Kubernetes (\code{launch/k8s\_job.yaml}) are
 included but were not used for the results in this report. The code and a README
-with these instructions are available at
+with these instructions are available at \\
 \url{https://github.com/akcayyusufkaan/serving-aware-semantic-ops}.
 
 %======================================================================
